@@ -1,0 +1,48 @@
+# review-agent on the VPS (Docker Compose stack "review-agent").
+# Self-hosted GitHub Actions runners for github.com/your-org/review-agent. Runs are started by the
+# PC trigger (scripts/pc-trigger.ps1, every 15 minutes), not from here.
+# The runners take the triage, fetch and review jobs. They never run PR code: the tests job runs
+# on an ephemeral-VM runner provider (a fresh VM per job), never here. No Docker socket and no host paths are mounted.
+#
+# Stack environment (.env), pasted by a person, never committed:
+#   RUNNER_TOKEN    registration token (valid 1 hour; only the first start of each runner uses it)
+x-runner: &runner
+  image: ghcr.io/actions/actions-runner:latest
+  restart: unless-stopped
+  entrypoint: ["/bin/bash", "-c"]
+  command:
+    - |
+      set -e
+      if ! command -v gh >/dev/null || ! command -v git >/dev/null; then
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq git jq curl ca-certificates >/dev/null
+        curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /usr/share/keyrings/githubcli-archive-keyring.gpg >/dev/null
+        echo "deb [signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq gh >/dev/null
+      fi
+      cd /home/runner
+      if [ ! -f .runner ]; then
+        ./config.sh --unattended --replace --url https://github.com/your-org/review-agent \
+          --token "$${RUNNER_TOKEN}" --name "$${RUNNER_NAME}" --labels review-agent
+      fi
+      exec ./run.sh
+
+services:
+  runner-1:
+    <<: *runner
+    environment:
+      RUNNER_TOKEN: ${RUNNER_TOKEN}
+      RUNNER_NAME: vps-review-agent-1
+    volumes: ["runner-1:/home/runner"]
+
+  runner-2:
+    <<: *runner
+    environment:
+      RUNNER_TOKEN: ${RUNNER_TOKEN}
+      RUNNER_NAME: vps-review-agent-2
+    volumes: ["runner-2:/home/runner"]
+
+volumes:
+  runner-1:
+  runner-2:

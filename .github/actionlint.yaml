@@ -1,0 +1,3 @@
+self-hosted-runner:
+  # VPS runners from deploy/vps-stack.compose.yaml
+  labels: [review-agent]

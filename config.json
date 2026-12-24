@@ -1,0 +1,34 @@
+{
+  "timezone": "Asia/Tokyo",
+  "target_repo": "your-org/your-repo",
+  "slack": {
+    "me_user_id": "U0EXAMPLE01",
+    "watch_channels": ["C0EXAMPLE01"],
+    "use_search": true,
+    "lookback_days_first_run": 3,
+    "remind_after_hours": 1,
+    "re_remind_every_hours": 4,
+    "stop_reminding_after_days": 3,
+    "quiet_hours": [0, 8]
+  },
+  "github": {
+    "watch_prs_search": "is:open draft:false",
+    "review_requested_search": ""
+  },
+  "review": {
+    "model": "claude-opus-5-5",
+    "max_turns": 60,
+    "claude_timeout_seconds": 720,
+    "max_items_per_run": 4,
+    "max_manual_items_per_run": 12,
+    "max_claude_runs_per_day": 60,
+    "settle_minutes": 30,
+    "settle_exempt_authors": [],
+    "auto_skip_authors": [],
+    "max_cost_usd_per_day": 40,
+    "max_cost_usd_per_item": 8,
+    "give_up_after_failures": 3,
+    "prompt_char_budget": 90000,
+    "inline_diff_chars": 40000
+  }
+}

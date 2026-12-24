@@ -1,0 +1,6 @@
+*
+!agent/
+!prompts/
+!config.json
+!REVIEW_PLAYBOOK.md
+**/__pycache__

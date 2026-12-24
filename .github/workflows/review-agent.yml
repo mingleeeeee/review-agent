@@ -1,0 +1,196 @@
+name: review-agent
+
+# Agent A. Bills only the Anthropic API key. There is no personal-credential path here:
+# the personal fallback is agent B (claude.ai cloud scheduled task), which a human turns on by hand.
+#
+# Secret isolation:
+#   triage / prepare / finish  Slack + read-only GitHub token, never the Anthropic key
+#   infer                      the Anthropic key only (claude -p, empty cwd + HOME, Read/Grep/Glob scoped to the item)
+#   fetch                      read-only GitHub token; archives the PR without running it
+#   tests                      runs the PR's code with no secrets, no token and permissions: {}
+
+on:
+  # Manual only. To scan on a schedule, add: schedule: [{ cron: "*/15 * * * *" }]
+  # Manual: gh workflow run review-agent.yml --repo your-org/review-agent -f pr=<number>[,<number>...]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "your-repo PR number(s) to review now, e.g. 643 or 643,660,655 (one run reviews them all; empty = scan as usual)"
+        required: false
+        default: ""
+
+# Every run (cron or manual) shares one group: GitHub runs one at a time and keeps at most one pending
+# run, so runs never write the ledger at once and nothing waits on a billed runner. A newer pending run
+# replaces an older pending one; a replaced scan loses nothing (the next scan sees the same PRs), but a
+# replaced manual `-f pr=<n>` request has to be sent again.
+concurrency:
+  group: review-agent
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  triage:
+    runs-on: [self-hosted, review-agent]   # VPS runner (deploy/vps-stack.compose.yaml): no Actions minutes
+    timeout-minutes: 15
+    permissions: { contents: write }
+    outputs:
+      has_work: ${{ steps.triage.outputs.has_work }}
+      tests_matrix: ${{ steps.triage.outputs.tests_matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main, fetch-depth: 0 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - id: triage
+        name: Ingest agent B results, scan Slack + GitHub, send reminders (no LLM)
+        env:
+          SLACK_USER_TOKEN: ${{ secrets.SLACK_USER_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          TARGET_REPO_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          MANUAL_PR: ${{ inputs.pr }}
+        run: python -m agent.runner triage
+      - name: Save state and reports
+        if: always()
+        env: { PUSH_TOKEN: "${{ github.token }}" }
+        run: bash scripts/save-state.sh triage
+
+  # Archives each PR head (exact SHA) without executing anything.
+  fetch:
+    needs: triage
+    if: needs.triage.outputs.has_work == 'true' && needs.triage.outputs.tests_matrix != '[]'
+    runs-on: [self-hosted, review-agent]
+    timeout-minutes: 10
+    permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.triage.outputs.tests_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: your-org/your-repo
+          token: ${{ secrets.TARGET_REPO_TOKEN }}
+          ref: refs/pull/${{ matrix.pr }}/head
+          persist-credentials: false
+      - name: Archive the exact commit
+        env: { SHA: "${{ matrix.sha }}" }
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
+            git fetch -q origin "$SHA" 2>/dev/null || true
+          fi
+          git cat-file -e "$SHA^{commit}" || { echo "commit $SHA not available (PR moved?)"; exit 1; }
+          git archive --format=tar.gz -o "$RUNNER_TEMP/src.tgz" "$SHA"
+      - uses: actions/upload-artifact@v4
+        with: { name: "src-${{ matrix.pr }}", path: "${{ runner.temp }}/src.tgz", retention-days: 1 }
+
+  # Runs the PR's own code: no secrets, no repo token, no permissions.
+  tests:
+    name: "tests (#${{ matrix.pr }})"
+    needs: [triage, fetch]
+    # !cancelled(): one PR whose head moved (its fetch leg failed) must not cancel the other PRs' tests
+    if: ${{ !cancelled() && needs.triage.outputs.has_work == 'true' && needs.triage.outputs.tests_matrix != '[]' }}
+    # PR code runs only on a throwaway VM per job, never on the shared VPS.
+    # Set runs-on to your own ephemeral runner label.
+    runs-on: ephemeral-ubuntu-latest
+    # Only the PR's own test files run here (a few minutes). The full suite (~25 min a head) is not run here:
+    # the target repo runs it once before merge.
+    timeout-minutes: 15
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.triage.outputs.tests_matrix) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: "src-${{ matrix.pr }}", path: "${{ runner.temp }}/in" }
+      # The PR's code runs only inside a throwaway container: nothing it starts outlives this step,
+      # so it can't watch later steps (e.g. read upload-artifact's runtime token) or forge another PR's log.
+      - name: Run tests (in a container)
+        # TESTS: the PR's own test files (validated in triage: plain tests/**/test_*.py paths only).
+        env: { PR: "${{ matrix.pr }}", SHA: "${{ matrix.sha }}", TESTS: "${{ matrix.tests }}" }
+        run: |
+          mkdir src && tar -xzf "$RUNNER_TEMP/in/src.tgz" -C src
+          out="$RUNNER_TEMP/test-${PR}.txt"
+          echo "head=${SHA}" > "$out"
+          # Only the PR's own test files run (triage starts no tests job for a PR that touches none).
+          # Pull first, outside the timed run: a fresh VM has no image cache.
+          timeout 240 docker pull -q python:3.12 >/dev/null 2>&1 || true
+          # The bash -c script is single-quoted on purpose: it expands inside the container.
+          # shellcheck disable=SC2016
+          timeout 780 docker run --quiet --rm --name "pr-tests-${PR}" -e TESTS -v "$PWD/src:/src" -w /src python:3.12 bash -c '
+            echo "## pip install"
+            timeout 420 pip install -q --root-user-action=ignore --disable-pip-version-check -e ".[dev]" 2>&1 | tail -20
+            files=""; for f in $TESTS; do [ -f "$f" ] && files="$files $f"; done
+            if [ -n "$files" ]; then
+              echo "## pytest: test files this PR touches:$files"
+              timeout 300 python -m pytest $files -q --no-header -p no:cacheprovider -rfE 2>&1 | tail -80
+              echo "pr_tests_exit=${PIPESTATUS[0]}"
+            else
+              echo "## pytest: this PR touches no test files"
+            fi' >> "$out" 2>&1 || true
+          docker rm -f "pr-tests-${PR}" >/dev/null 2>&1 || true
+          tail -5 "$out"
+      - uses: actions/upload-artifact@v4
+        with: { name: "test-${{ matrix.pr }}", path: "${{ runner.temp }}/test-${{ matrix.pr }}.txt", retention-days: 1 }
+
+  review:
+    # Not `needs: tests`: a tests job that no runner picks up would hold this job, and with it the single
+    # concurrency group, for up to 24 hours. A step waits for the fetch and tests jobs (at most 30 min).
+    needs: [triage]
+    if: ${{ !cancelled() && needs.triage.outputs.has_work == 'true' }}
+    runs-on: [self-hosted, review-agent]
+    permissions: { contents: write, actions: write }   # actions: read this run's jobs, cancel leftovers
+    timeout-minutes: 200   # a manual batch (up to 12 PRs) is reviewed one after another; VPS time is free
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with:
+          repository: your-org/your-repo
+          token: ${{ secrets.TARGET_REPO_TOKEN }}
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Wait for the fetch and tests jobs (at most 30 min)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TESTS_MATRIX: ${{ needs.triage.outputs.tests_matrix }}
+        run: python -m agent.runner wait-tests
+      # One directory per artifact (test-<pr>/test-<pr>.txt): a log is bound to its PR by the artifact name.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { pattern: "test-*", path: work/tests }
+      - name: Prepare prompts and source snapshots (Slack read + GitHub read, no Anthropic key)
+        env:
+          SLACK_USER_TOKEN: ${{ secrets.SLACK_USER_TOKEN }}
+          TARGET_REPO_TOKEN: ${{ secrets.TARGET_REPO_TOKEN }}
+        run: python -m agent.runner prepare
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: npm install -g @anthropic-ai/claude-code@2.1.335
+      - name: Review with Claude (API key only)
+        env:
+          AGENT_ANTHROPIC_API_KEY: ${{ secrets.AGENT_ANTHROPIC_API_KEY }}
+        run: python -m agent.runner infer
+      - name: Reports, ledger and DMs (Slack bot, no Anthropic key)
+        if: always()
+        env:
+          SLACK_USER_TOKEN: ${{ secrets.SLACK_USER_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: python -m agent.runner finish
+      - name: Save state and reports
+        if: always()
+        env: { PUSH_TOKEN: "${{ github.token }}" }
+        run: bash scripts/save-state.sh review
+      - name: Cancel this run if a tests job is still queued (frees the concurrency group)
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TESTS_MATRIX: ${{ needs.triage.outputs.tests_matrix }}
+        run: python -m agent.runner cancel-left-tests
